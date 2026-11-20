@@ -44,6 +44,11 @@ class TzHelperTest extends Specification {
         TzHelper.getCorrectedTimeZoneIdFrom('W. Europe Standard Time') == 'Europe/Vienna'
     }
 
+    def 'test Pacific Standard Time maps to Los Angeles, not Vancouver'() {
+        expect: 'CLDR territory-001 default; Vancouver diverges from US rules since 2026-11-01'
+        TzHelper.getCorrectedTimeZoneIdFrom('Pacific Standard Time') == 'America/Los_Angeles'
+    }
+
     def 'test Hawaiian timezone mapping'() {
         expect:
         // US/Hawaii is normalized to Pacific/Honolulu by the TimeZoneRegistry
