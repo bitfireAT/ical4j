@@ -10,6 +10,8 @@ import net.fortuna.ical4j.model.property.TzOffsetFrom;
 import net.fortuna.ical4j.model.property.TzOffsetTo;
 import net.fortuna.ical4j.util.CompatibilityHints;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -32,6 +34,8 @@ import static net.fortuna.ical4j.model.Property.TZOFFSETFROM;
  */
 public class ZoneRulesBuilder {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ZoneRulesBuilder.class);
+
     private @Nullable VTimeZone vTimeZone;
 
     public ZoneRulesBuilder vTimeZone(VTimeZone vTimeZone) {
@@ -40,57 +44,47 @@ public class ZoneRulesBuilder {
     }
 
     /**
-     * Build a list of historical transitions for the recognised standard offset. For example, where the standard UTC
-     * offset changes from -7 to -8 permanently.
-     * @param observances
-     * @return
+     * Build the transitions between successive standard offsets in onset order.
      */
-    private List<ZoneOffsetTransition> buildStandardOffsetTransitions(List<Standard> observances) {
+    private List<ZoneOffsetTransition> buildStandardOffsetTransitions(SortedMap<Instant, ZoneOffset> standardOffsets,
+                                                                      ZoneOffset initialOffset) {
         List<ZoneOffsetTransition> transitions = new ArrayList<>();
-
-        // sort and iterate comparing the standard offset for each observance
-        ZoneOffset prevOffset = null;
-
-        // reverse iterate observances to calculate historical occurrences
-        List<Standard> sorted = new ArrayList<>(observances);
-        sorted.sort((o1, o2) -> {
-            DtStart<LocalDateTime> o1Start = o1.getRequiredProperty("DTSTART");
-            DtStart<LocalDateTime> o2Start = o2.getRequiredProperty("DTSTART");
-            return TemporalComparator.INSTANCE.compare(o1Start.getDate(), o2Start.getDate());
-        });
-
-        for (var observance : sorted) {
-            // ignore transitions that have no effect..
-            Optional<TzOffsetFrom> offsetFrom = observance.getProperty(TZOFFSETFROM);
-            TzOffsetTo offsetTo = observance.getRequiredProperty(Property.TZOFFSETTO);
-            DtStart<LocalDateTime> start = observance.getRequiredProperty("DTSTART");
-
-            if (prevOffset != null && offsetFrom.isPresent()) {
-                if (!offsetTo.getOffset().equals(prevOffset)) {
-                    transitions.add(ZoneOffsetTransition.of(start.getDate(), prevOffset, offsetTo.getOffset()));
-                }
+        ZoneOffset previous = initialOffset;
+        for (var onset : standardOffsets.entrySet()) {
+            ZoneOffset next = onset.getValue();
+            if (!next.equals(previous)) {
+                // The onset instant uses the prior wall offset, which can differ from the prior standard offset.
+                transitions.add(ZoneOffsetTransition.of(LocalDateTime.ofInstant(onset.getKey(), previous), previous, next));
+                previous = next;
             }
-            prevOffset = offsetTo.getOffset();
         }
-
         return transitions;
     }
 
     /**
-     * Build a list of transitions for historical DST changes. These are typically temporary offset changes
-     * every six months.
-     * @param observances
-     * @return
+     * Build historical wall transitions and record the standard offset at each STANDARD onset.
      */
-    private List<ZoneOffsetTransition> buildDSTTransitions(List<Observance> observances) {
+    private List<ZoneOffsetTransition> buildWallOffsetTransitions(List<Observance> observances,
+                                                                  Map<Instant, ZoneOffset> standardOffsets) {
         List<ZoneOffsetTransition> transitions = new ArrayList<>();
+        // Fixed standard offsets need no history, including fixed zones with a single no-op observance.
+        boolean varyingStandardOffset = observances.stream()
+                .filter(Standard.class::isInstance)
+                .map(obs -> obs.<TzOffsetTo>getRequiredProperty(Property.TZOFFSETTO).getOffset())
+                .distinct().limit(2).count() > 1;
 
         for (Observance observance : observances) {
             Optional<TzOffsetFrom> offsetFrom = observance.getProperty(TZOFFSETFROM);
             TzOffsetTo offsetTo = observance.getRequiredProperty(Property.TZOFFSETTO);
 
-            // ignore transitions that have no effect..
-            if (offsetFrom.isPresent() && !offsetFrom.get().getOffset().equals(offsetTo.getOffset())) {
+            if (offsetFrom.isEmpty()) {
+                continue;
+            }
+            final ZoneOffset offset = offsetFrom.get().getOffset();
+            final ZoneOffset next = offsetTo.getOffset();
+            final boolean wallOffsetChanges = !offset.equals(next);
+            final boolean recordStandardOffset = varyingStandardOffset && observance instanceof Standard;
+            if (recordStandardOffset || wallOffsetChanges) {
                 final DtStart<Temporal> start = observance.getRequiredProperty("DTSTART");
                 LocalDateTime startDate;
                 if (!(start.getDate() instanceof LocalDateTime)) {
@@ -115,7 +109,6 @@ public class ZoneRulesBuilder {
                 // on the JVM default zone (e.g. Asia/Tokyo's expired 1948-1951 DST yields +10:00 east of
                 // UTC). Seeding getDates with an OffsetDateTime at TZOFFSETFROM makes the UNTIL comparison
                 // deterministic, mirroring Observance.getLatestOnset.
-                final ZoneOffset offset = offsetFrom.get().getOffset();
                 final SortedSet<LocalDateTime> onsets = new TreeSet<>();
                 // the initial instance is always a transition onset (also covers non-recurring
                 // observances, whose single DTSTART transition must not be dropped - issue #793).
@@ -125,8 +118,31 @@ public class ZoneRulesBuilder {
                 final OffsetDateTime limit = periodEnd.atOffset(offset);
                 final List<RRule<OffsetDateTime>> rrules = observance.getProperties(Property.RRULE);
                 for (RRule<OffsetDateTime> rrule : rrules) {
-                    rrule.getRecur().getDates(seed, seed, limit)
-                            .forEach(d -> onsets.add(d.toLocalDateTime()));
+                    final var recur = rrule.getRecur();
+                    // A single period's BY* cross-product is materialised in full by the recurrence
+                    // engine before the onset cap below can apply, so a rule whose per-period expansion
+                    // is itself unbounded (e.g. BYYEARDAY x BYHOUR x BYMINUTE x BYSECOND) would exhaust
+                    // memory regardless of the cap. A real observance has a per-period product of one,
+                    // so skipping such a rule affects crafted input only (the DTSTART onset is retained).
+                    final long perPeriod = recur.getMaxCandidatesPerPeriod();
+                    if (perPeriod > Observance.MAX_RECURRENCE_ONSETS) {
+                        LOG.warn("Ignoring observance RRULE with an excessive per-period expansion ({} "
+                                + "candidates) when building zone rules", perPeriod);
+                        continue;
+                    }
+                    // Bound the expansion: a real observance recurs yearly, so the window [DTSTART, now]
+                    // yields at most a few hundred onsets, while a crafted sub-yearly frequency (e.g.
+                    // FREQ=HOURLY) with an early DTSTART would otherwise expand to millions from a few
+                    // hundred bytes of parsed calendar data. Observance.MAX_RECURRENCE_ONSETS caps the
+                    // number of onsets generated.
+                    final List<OffsetDateTime> expanded = recur.getDates(seed, seed, limit,
+                            Observance.MAX_RECURRENCE_ONSETS);
+                    if (expanded.size() >= Observance.MAX_RECURRENCE_ONSETS) {
+                        LOG.warn("Observance RRULE reached the onset expansion cap of {} when building zone "
+                                + "rules; historical transitions beyond the cap are omitted",
+                                Observance.MAX_RECURRENCE_ONSETS);
+                    }
+                    expanded.forEach(d -> onsets.add(d.toLocalDateTime()));
                 }
                 final List<RDate<LocalDateTime>> rdates = observance.getProperties(Property.RDATE);
                 for (RDate<LocalDateTime> rdate : rdates) {
@@ -135,11 +151,24 @@ public class ZoneRulesBuilder {
                     final Stream<LocalDateTime> rdateOnsets = rdate.getPeriods().isPresent()
                             ? rdate.getPeriods().get().stream().map(p -> LocalDateTime.from(p.getStart()))
                             : rdate.getDates().stream();
-                    rdateOnsets.filter(d -> !d.isBefore(startDate) && !d.isAfter(rangeEnd))
-                            .forEach(onsets::add);
+                    rdateOnsets.filter(d -> !d.isBefore(startDate)).forEach(d -> {
+                        if (!d.isAfter(rangeEnd)) {
+                            onsets.add(d);
+                        } else if (recordStandardOffset && !wallOffsetChanges) {
+                            // An explicit future standard-offset designation need not move the wall clock.
+                            standardOffsets.put(d.toInstant(offset), next);
+                        }
+                    });
                 }
 
-                onsets.forEach(d -> transitions.add(ZoneOffsetTransition.of(d, offset, offsetTo.getOffset())));
+                for (LocalDateTime onset : onsets) {
+                    if (recordStandardOffset) {
+                        standardOffsets.put(onset.toInstant(offset), next);
+                    }
+                    if (wallOffsetChanges) {
+                        transitions.add(ZoneOffsetTransition.of(onset, offset, next));
+                    }
+                }
             }
         }
         return transitions;
@@ -210,10 +239,17 @@ public class ZoneRulesBuilder {
                     dayOfWeek = null;
                 }
 
+                Integer indicator = transitionDayIndicator(recurMonth, dayOfMonth, dayOfWeek);
+                if (indicator == null) {
+                    LOG.warn("Observance RRULE [{}] names a day that does not occur in {} every year; no future "
+                            + "transition rule is built for it", recur, recurMonth);
+                    continue;
+                }
+
                 var time = LocalTime.from(startDate.getDate());
                 boolean endOfDay = false;
                 var timeDefinition = TimeDefinition.WALL;
-                transitionRules.add(ZoneOffsetTransitionRule.of(recurMonth, dayOfMonth, dayOfWeek, time, endOfDay,
+                transitionRules.add(ZoneOffsetTransitionRule.of(recurMonth, indicator, dayOfWeek, time, endOfDay,
                         timeDefinition, standardOffset, offsetFrom.getOffset(), offsetTo.getOffset()));
             }
         }
@@ -266,6 +302,47 @@ public class ZoneRulesBuilder {
      * @param ordinal a non-zero BYDAY ordinal
      * @return the equivalent day-of-month indicator
      */
+    /**
+     * Translates a day of the month (from BYMONTHDAY or the DTSTART day) to a day-of-month indicator
+     * that {@link ZoneOffsetTransitionRule} can resolve in every year. The rule creates each year's
+     * transition with {@code LocalDate.of}, so a positive indicator past the shortest length of the
+     * month (February 30, June 31, or February 29 in a common year) throws {@code DateTimeException}
+     * for every instant after the last explicit transition, and {@code of} rejects an indicator below
+     * {@code -28}.
+     * <p>
+     * With a day-of-week the day is an anchor, so one past the shortest length of the month is counted
+     * back from the end instead, and one below {@code -28} is counted from the start. A fixed date
+     * (no day-of-week) that does not occur in the month every year means the RRULE does not fire in
+     * those years (RFC 5545 ignores invalid dates), which a yearly rule cannot express.
+     *
+     * @param month the month of the transition
+     * @param dayOfMonth a day of the month, counted back from the end of the month if negative
+     * @param dayOfWeek the day-of-week of the transition, or null for a fixed date
+     * @return an indicator for {@link ZoneOffsetTransitionRule#of}, or null if a fixed date does not
+     * occur in the month every year
+     */
+    static @Nullable Integer transitionDayIndicator(java.time.Month month, int dayOfMonth,
+                                                    java.time.@Nullable DayOfWeek dayOfWeek) {
+        int minLength = month.minLength();
+        int maxLength = month.maxLength();
+        if (dayOfMonth == 0) {
+            return null;
+        }
+        if (dayOfWeek != null) {
+            if (dayOfMonth > minLength) {
+                return Math.min(-1, Math.max(-28, dayOfMonth - maxLength - 1));
+            } else if (dayOfMonth < -28) {
+                return Math.max(1, minLength + 1 + dayOfMonth);
+            }
+            return dayOfMonth;
+        }
+        if (Math.abs(dayOfMonth) > minLength) {
+            return null;
+        }
+        // a fixed-length month counts a day below -28 (e.g. -30 in a 31-day month) from the start
+        return dayOfMonth < -28 ? maxLength + 1 + dayOfMonth : dayOfMonth;
+    }
+
     private static int dayOfMonthIndicator(int ordinal) {
         int indicator = ordinal > 0 ? (ordinal - 1) * 7 + 1 : (ordinal + 1) * 7 - 1;
         // past the fourth week (5SU, -5SU) clamp to +-28: -28 is the lowest indicator
@@ -294,12 +371,14 @@ public class ZoneRulesBuilder {
         var standardOffset = offsetTo.getOffset();
         var wallOffset = offsetTo.getOffset();
 
-        List<Standard> stdObservances = timeZone.getComponents(Observance.STANDARD);
-        List<ZoneOffsetTransition> standardOffsetTransitions = buildStandardOffsetTransitions(stdObservances);
-        Collections.sort(standardOffsetTransitions);
-
-        List<ZoneOffsetTransition> offsetTransitions = buildDSTTransitions(timeZone.getObservances());
+        var standardOffsets = new TreeMap<Instant, ZoneOffset>();
+        List<ZoneOffsetTransition> offsetTransitions =
+                buildWallOffsetTransitions(timeZone.getObservances(), standardOffsets);
         Collections.sort(offsetTransitions);
+        ZoneOffset initialStandardOffset = standardOffsets.isEmpty()
+                ? standardOffset : standardOffsets.firstEntry().getValue();
+        List<ZoneOffsetTransition> standardOffsetTransitions =
+                buildStandardOffsetTransitions(standardOffsets, initialStandardOffset);
 
         // only create transition rules from the latest definitions..
         // NOTE: order of transition rules is significant.. if currently in DST next transition should be
@@ -316,6 +395,6 @@ public class ZoneRulesBuilder {
 
         List<ZoneOffsetTransitionRule> transitionRules = buildTransitionRules(latestObservances, standardOffset);
 
-        return ZoneRules.of(standardOffset, wallOffset, standardOffsetTransitions, offsetTransitions, transitionRules);
+        return ZoneRules.of(initialStandardOffset, wallOffset, standardOffsetTransitions, offsetTransitions, transitionRules);
     }
 }

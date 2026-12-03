@@ -175,12 +175,28 @@ You may also find the [Java Legacy Date-Time Code] web page useful.
     net.fortuna.ical4j.factory.encoder=net.fortuna.ical4j.util.DefaultEncoderFactory
 
     net.fortuna.ical4j.recur.maxincrementcount=1000
+
+    # Size in bytes from which decoded inline ATTACH data is held in a memory-mapped temporary file (deleted once
+    # mapped) instead of on the heap. A negative value keeps all inline data on the heap.
+    net.fortuna.ical4j.attach.mapped.threshold=1048576
     
     net.fortuna.ical4j.timezone.cache.impl=net.fortuna.ical4j.util.MapTimeZoneCache
 
 
 ### Compatibility Hints
  
+#### Explicit non-TEXT property values
+
+Properties that support TEXT escaping preserve literal backslashes when they declare an
+explicit non-TEXT `VALUE` type. For example, `\,` is read as a backslash and comma rather
+than just a comma. Relaxed parsing and the compatibility hints do not restore the previous
+unescaping behavior. Filter operands with an explicit non-TEXT `VALUE` also compare those
+characters literally.
+
+When writing these properties, raw CR, LF, and CRLF are emitted as `\n` to keep them on
+one content line. Reading the result yields a literal backslash followed by `n`. An
+original line break and an original literal `\n` therefore have the same serialized form.
+
 #### Relaxed Parsing
     
     ical4j.parsing.relaxed={true|false}
